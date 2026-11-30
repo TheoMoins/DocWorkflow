@@ -20,7 +20,7 @@
 
 SIZE=$1
 MODE=$2
-CFG=$WORK/DocWorkflow_ml/configs/cmmhwr/jeanzay/jeanzay_ML-Medusa0.2-${SIZE}_k4
+CFG=$WORK/DocWorkflow_ml/configs/multiline/jeanzay_ML-Medusa0.2-${SIZE}_k4
 
 source $WORK/DocWorkflow_ml/scripts/jz_env.sh
 set -eo pipefail
