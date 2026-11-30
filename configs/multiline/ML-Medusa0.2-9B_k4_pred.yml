@@ -1,0 +1,28 @@
+# Serveur local (hors Jean Zay) : multiligne k=4 avec le modèle fusionné MEDUSA 0.2 9B + adapter.
+# À lancer depuis la racine du dépôt (chemins relatifs : ../data/..., outputs/...).
+# Test de la compétition par défaut ; valid avec : predict -t htr -d valid -o results/ML-Medusa0.2-9B_k4_valid
+run_name: "ML-Medusa0.2-9B_k4_test"
+output_dir: "results"
+device: "cuda"
+use_wandb: false
+save_image: true
+
+data:
+  valid: "../data/ICDAR_Competition/valid"
+  test: "../data/ICDAR_Competition/test"
+
+tasks:
+  htr:
+    type: VLMMultiLineHTR
+    config:
+      use_metadata: true
+      model_name: 'outputs/models/Medusa0.2MultiLine-9B-k4'
+      device_map: "auto"
+      lines_per_crop: 4
+      max_new_tokens: 512
+      line_batch_size: 4
+      max_pixels: 401408
+      prompt_template: >
+        Transcribe the handwritten text in this image, one output line per line of text.
+        {conventions}
+        Output ONLY the transcription.
