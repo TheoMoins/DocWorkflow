@@ -104,8 +104,11 @@ def alto_two_zones(temp_dir):
         text_block = ET.SubElement(print_space, "TextBlock", ID=block_id, TAGREFS="BT1")
         for i in range(n_lines):
             y = 50 + 40 * i
-            ET.SubElement(text_block, "TextLine", ID=f"{block_id}_l{i}",
-                          BASELINE=f"{x0} {y} {x0 + 280} {y}")
+            line = ET.SubElement(text_block, "TextLine", ID=f"{block_id}_l{i}",
+                                 BASELINE=f"{x0} {y} {x0 + 280} {y}")
+            shape = ET.SubElement(line, "Shape")
+            ET.SubElement(shape, "Polygon",
+                          POINTS=f"{x0} {y - 20} {x0 + 280} {y - 20} {x0 + 280} {y + 5} {x0} {y + 5}")
 
     alto_path = temp_dir / "test_two_zones.xml"
     tree = ET.ElementTree(alto)
@@ -240,14 +243,17 @@ def alto_page_with_ignored_zone(temp_dir):
     page = ET.SubElement(layout, "Page", ID="p1", HEIGHT="480", WIDTH="640")
     print_space = ET.SubElement(page, "PrintSpace", HEIGHT="480", WIDTH="640")
 
-    for block_id, tag, n_lines in [("b1", "BT1", 3), ("margin", "BT2", 1), ("b2", "BT1", 2)]:
+    # Géométries disjointes : b1 en haut à gauche, marge à droite, b2 plus bas à gauche
+    for block_id, tag, n_lines, x0, y0 in [("b1", "BT1", 3, 10, 50), ("margin", "BT2", 1, 330, 50),
+                                           ("b2", "BT1", 2, 10, 250)]:
         text_block = ET.SubElement(print_space, "TextBlock", ID=block_id, TAGREFS=tag)
         for i in range(n_lines):
-            y = 50 + 40 * i
+            y = y0 + 40 * i
             line = ET.SubElement(text_block, "TextLine", ID=f"{block_id}_l{i}",
-                                 BASELINE=f"10 {y} 290 {y}")
+                                 BASELINE=f"{x0} {y} {x0 + 280} {y}")
             shape = ET.SubElement(line, "Shape")
-            ET.SubElement(shape, "Polygon", POINTS=f"10 {y - 20} 290 {y - 20} 290 {y + 5} 10 {y + 5}")
+            ET.SubElement(shape, "Polygon",
+                          POINTS=f"{x0} {y - 20} {x0 + 280} {y - 20} {x0 + 280} {y + 5} {x0} {y + 5}")
             ET.SubElement(line, "String", CONTENT="GT text", WC="1.0")
 
     alto_path = src_dir / "page.xml"
@@ -458,3 +464,95 @@ def test_multiline_step_params(vlm_multiline_config):
     vlm_multiline_config.update({"save_steps": 1000, "eval_steps": 500})
     hp = VLMMultiLineHTRTask(vlm_multiline_config).hyperparams
     assert (hp["save_steps"], hp["eval_steps"]) == (1000, 500)
+
+
+# ---------------------------------------------------------------------------
+# Regroupement spatial dans la tâche (règles géométriques : tests/test_utils/test_line_blocks.py)
+# et budget de pixels
+# ---------------------------------------------------------------------------
+
+def test_prepare_training_data_two_columns(vlm_multiline_config, temp_dir):
+    """Entraînement : colonnes entrelacées dans l'ALTO -> cibles par colonne, en ordre visuel."""
+    _write_training_page(temp_dir / "train", [])
+    # Remplace l'ALTO par une page à deux colonnes entrelacées
+    ns = "http://www.loc.gov/standards/alto/ns-v4#"
+    alto = ET.Element("alto", nsmap={None: ns})
+    desc = ET.SubElement(alto, "Description")
+    ET.SubElement(desc, "MeasurementUnit").text = "pixel"
+    ET.SubElement(ET.SubElement(desc, "sourceImageInformation"), "fileName").text = "page.jpg"
+    ET.SubElement(ET.SubElement(alto, "Tags"), "OtherTag", ID="BT1", LABEL="MainZone")
+    page = ET.SubElement(ET.SubElement(alto, "Layout"), "Page", ID="p1", HEIGHT="480", WIDTH="640")
+    block = ET.SubElement(ET.SubElement(page, "PrintSpace"), "TextBlock", ID="b1", TAGREFS="BT1")
+    for i in range(2):
+        y = 50 + 40 * i
+        for c, x in [("L", 10), ("R", 330)]:
+            line = ET.SubElement(block, "TextLine", ID=f"{c}{i}", BASELINE=f"{x} {y + 25} {x + 280} {y + 25}")
+            ET.SubElement(ET.SubElement(line, "Shape"), "Polygon",
+                          POINTS=f"{x} {y} {x + 280} {y} {x + 280} {y + 30} {x} {y + 30}")
+            ET.SubElement(line, "String", CONTENT=f"{c}{i}", WC="1.0")
+    ET.ElementTree(alto).write(temp_dir / "train" / "page.xml", xml_declaration=True, encoding="UTF-8")
+    vlm_multiline_config["lines_per_crop"] = 2
+
+    samples = VLMMultiLineHTRTask(vlm_multiline_config)._prepare_training_data_lines(temp_dir / "train")
+
+    assert sorted(s["text"] for s in samples) == [["L0", "L1"], ["R0", "R1"]]
+
+
+def test_process_batch_maps_visual_order_back_to_ids(vlm_multiline_config, temp_dir):
+    """Inférence : ALTO en ordre bas-haut ; la sortie (lue de haut en bas) revient sur les bons IDs."""
+    _write_training_page(temp_dir / "src", ["x", "y"], name="page")
+    path = temp_dir / "src" / "page.xml"
+    tree = ET.parse(str(path))
+    ns = {"alto": "http://www.loc.gov/standards/alto/ns-v4#"}
+    block = tree.getroot().find(".//alto:TextBlock", ns)
+    first, second = block.findall("alto:TextLine", ns)
+    block.remove(first)
+    block.append(first)  # ordre ALTO : l1 (bas) puis l0 (haut)
+    tree.write(str(path), xml_declaration=True, encoding="UTF-8")
+
+    vlm_multiline_config["lines_per_crop"] = 2
+    task = VLMMultiLineHTRTask(vlm_multiline_config)
+    task.is_minicpm = True
+    task._generate_from_messages = lambda messages: "haut\nbas"
+    out_dir = temp_dir / "out"
+    out_dir.mkdir()
+    task._process_batch([str(path)], str(path.parent), str(out_dir), save_image=False)
+
+    assert _read_line_texts(out_dir / "page.xml") == {"l0": "haut", "l1": "bas"}
+
+
+def test_max_pixels_fixed_and_proportional(vlm_multiline_config):
+    """fixed : crop inchangé, plafond processor = max_pixels ; proportional : n × max_pixels par crop."""
+    img = Image.new('RGB', (400, 400), 'white')
+    boundaries = [[[0, 0], [400, 0], [400, 100], [0, 100]], [[0, 300], [400, 300], [400, 400], [0, 400]]]
+    vlm_multiline_config.update({"max_pixels": 10000, "lines_per_crop": 4})
+
+    fixed = VLMMultiLineHTRTask(vlm_multiline_config)
+    assert fixed.hyperparams["max_pixels"] == 10000
+    assert fixed._extract_multiline_image(img, boundaries).size == (400, 400)
+
+    vlm_multiline_config["max_pixels_mode"] = "proportional"
+    prop = VLMMultiLineHTRTask(vlm_multiline_config)
+    assert prop.hyperparams["max_pixels"] == 40000
+    w, h = prop._extract_multiline_image(img, boundaries).size
+    assert 19000 <= w * h <= 20000  # 2 lignes -> 2 × 10000 pixels
+    assert abs(w - h) <= 1
+
+    vlm_multiline_config["max_pixels_mode"] = "other"
+    with pytest.raises(ValueError):
+        VLMMultiLineHTRTask(vlm_multiline_config)
+
+
+def test_check_seq_length(vlm_multiline_config):
+    """k=4 proportionnel à 401 408 px/ligne (~1 568 jetons image) : 1 024 refusé, 2 048 accepté."""
+    vlm_multiline_config.update({"max_pixels": 401408, "max_pixels_mode": "proportional",
+                                 "max_seq_length": 1024})
+    with pytest.raises(ValueError):
+        VLMMultiLineHTRTask(vlm_multiline_config)._check_seq_length()
+
+    vlm_multiline_config["max_seq_length"] = 2048
+    VLMMultiLineHTRTask(vlm_multiline_config)._check_seq_length()
+
+    # Réglage actuel (fixe, 1 024) : accepté
+    vlm_multiline_config.update({"max_pixels_mode": "fixed", "max_seq_length": 1024})
+    VLMMultiLineHTRTask(vlm_multiline_config)._check_seq_length()

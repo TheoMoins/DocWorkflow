@@ -15,30 +15,11 @@ from src.alto.alto_lines import read_lines_geometry
 from src.alto.alto_text import copy_alto_without_text, write_text_to_alto
 from src.utils.lazy_dataset import LazyLineDataset as _LazyLineDataset
 from src.content.weighted_sampling import special_char_density
+from src.utils.line_blocks import DEFAULTS as GROUPING_DEFAULTS, group_lines_into_blocks
 
 # Large page scans (> 179 Mpx) would otherwise be rejected as "decompression bombs".
 Image.MAX_IMAGE_PIXELS = None
 
-
-def group_lines_into_blocks(lines, k):
-    """
-    Groupe les lignes consécutives (ordre de lecture) par blocs d'au plus k lignes,
-    sans jamais faire chevaucher deux TextBlocks : un changement de zone clôt le bloc
-    courant, même s'il contient moins de k lignes.
-    """
-    if k < 1:
-        raise ValueError(f"k must be >= 1, got {k}")
-
-    blocks = []
-    current = []
-    for line in lines:
-        if current and (len(current) == k or line.get('block_id') != current[-1].get('block_id')):
-            blocks.append(current)
-            current = []
-        current.append(line)
-    if current:
-        blocks.append(current)
-    return blocks
 
 def _normalized_edit_distance(a, b):
     """Distance de Levenshtein normalisée par la longueur de la plus longue chaîne."""
@@ -99,6 +80,19 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
         self.lines_per_crop = config.get('lines_per_crop', 4)
         self.rolling_window = config.get('rolling_window', False)
         self.dedup_threshold = config.get('dedup_threshold', 0.1)
+        # Regroupement spatial des lignes (src/utils/line_blocks.py), surchargeable dans la config
+        self.grouping_params = {name: config.get(name, default) for name, default in GROUPING_DEFAULTS.items()}
+        # Budget de pixels : 'fixed' = max_pixels par crop quel que soit le nombre de lignes
+        # (réglage des modèles ML-Medusa0.2-*_k4) ; 'proportional' = max_pixels par ligne,
+        # soit n × max_pixels pour un crop de n lignes (résolution par ligne constante).
+        self.max_pixels_mode = config.get('max_pixels_mode', 'fixed')
+        if self.max_pixels_mode not in ('fixed', 'proportional'):
+            raise ValueError(f"max_pixels_mode must be 'fixed' or 'proportional', got {self.max_pixels_mode!r}")
+        self.max_pixels_per_line = self.hyperparams['max_pixels']
+        if self.max_pixels_mode == 'proportional':
+            # Plafond du processor = budget du plus grand crop ; chaque crop est réduit à son
+            # propre budget (n lignes) dans _extract_multiline_image.
+            self.hyperparams['max_pixels'] = self.lines_per_crop * self.max_pixels_per_line
 
         self.hyperparams.update({
             'lora_r': config.get('lora_r', 16),
@@ -138,8 +132,15 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
         if max_x - min_x <= 0 or max_y - min_y <= 0:
             return None
 
-        result = image.crop((min_x, min_y, max_x, max_y))
-        return pad_to_max_ratio(result)
+        result = pad_to_max_ratio(image.crop((min_x, min_y, max_x, max_y)))
+        if self.max_pixels_mode == 'proportional':
+            n_lines = sum(1 for boundary in boundaries if boundary)
+            budget = n_lines * self.max_pixels_per_line
+            w, h = result.size
+            if w * h > budget:
+                scale = (budget / (w * h)) ** 0.5
+                result = result.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BICUBIC)
+        return result
     
     # modified for multiple images
     #TODO: modify args
@@ -278,8 +279,9 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
                 # Load page image
                 page_image = Image.open(image_path).convert("RGB")
                 
-                # One bounding-box crop per block of k lines within a zone
-                lineblocks = group_lines_into_blocks(lines, self.lines_per_crop)
+                # One bounding-box crop per spatially coherent block of <= k lines
+                # (lines within a block in visual order, see group_lines_into_blocks)
+                lineblocks = group_lines_into_blocks(lines, self.lines_per_crop, **self.grouping_params)
                 blocks = [
                     (self._extract_multiline_image(page_image, [line.get('boundary') for line in block]),
                      len(block))
@@ -291,13 +293,14 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
                 for i in range(0, len(blocks), self.batch_size):
                     block_results.extend(self._recognize_batch(blocks[i:i+self.batch_size]))
 
-                recognized_texts = [t for r in block_results for t in r['texts']]
-                # Each block result holds exactly len(block) texts, so the flattened list
-                # stays aligned with the flattened blocks, i.e. with `lines`.
+                # Each block result holds exactly len(block) texts, in the block's (visual)
+                # line order: map them back by line id, independently of the page order.
                 recognized_texts_by_id = {
-                    line['id']: result
-                    for line, result in zip((ln for block in lineblocks for ln in block), recognized_texts)
+                    line['id']: text
+                    for block, r in zip(lineblocks, block_results)
+                    for line, text in zip(block, r['texts'])
                 }
+                recognized_texts = [recognized_texts_by_id[line['id']] for line in lines]
                 n_mismatch = sum(r['n_mismatch'] for r in block_results)
                 n_deduped = sum(r['n_deduped'] for r in block_results)
 
@@ -350,12 +353,14 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
     def _prepare_training_data_lines(self, data_path):
         """
         Prepare multi-line training samples from ALTO XML + page images.
-        One sample per block of at most k consecutive lines of a TextBlock
-        (group_lines_into_blocks). Crops are performed lazily in _format_conversation.
+        One sample per spatially coherent block of at most k lines (group_lines_into_blocks,
+        same grouping as at inference): target lines in visual order, and no other line inside
+        the crop. Crops are performed lazily in _format_conversation.
 
-        A line with empty GT text or without a usable polygon (missing or zero-area) also closes the current block:
-        it would be visible in the bounding-box crop (or missing from it) while absent
-        from the target, which would teach the model to skip or invent lines.
+        A line with empty GT text is excluded from blocks but kept as an obstacle: no crop may
+        contain it, since it would be visible while absent from the target (which would teach
+        the model to skip or invent lines). A line without a usable polygon (missing or
+        zero-area) cannot be located and is dropped.
 
         Pages with fewer than k usable lines (e.g. line-level datasets with one line per
         ALTO file) are skipped for now.
@@ -369,6 +374,7 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
         skipped = 0
         skipped_lines = 0
         skipped_short = 0
+        block_sizes = {}
 
         for xml_path in xml_files:
             base_name = Path(xml_path).stem
@@ -385,22 +391,26 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
 
             _, lines, _ = read_lines_geometry(xml_path)
 
-            # Split each TextBlock into runs of usable lines; the run index acts as a zone
-            # boundary for group_lines_into_blocks.
-            usable = []
-            run = 0
+            # Usable lines are grouped; lines with a polygon but no GT text are obstacles:
+            # visible on the page but absent from the target, so no crop may contain them.
+            # Lines without a usable polygon cannot be located and are dropped.
+            usable, obstacles = [], []
             for line in lines:
-                if not line.get('text', '').strip() or not self._boundary_has_area(line.get('boundary')):
+                has_area = self._boundary_has_area(line.get('boundary'))
+                if line.get('text', '').strip() and has_area:
+                    usable.append(line)
+                else:
                     skipped_lines += 1
-                    run += 1
-                    continue
-                usable.append({**line, 'block_id': (line.get('block_id'), run)})
+                    if has_area:
+                        obstacles.append(line['boundary'])
 
             if len(usable) < self.lines_per_crop:
                 skipped_short += 1
                 continue
 
-            for block in group_lines_into_blocks(usable, self.lines_per_crop):
+            for block in group_lines_into_blocks(usable, self.lines_per_crop, obstacles=obstacles,
+                                                 **self.grouping_params):
+                block_sizes[len(block)] = block_sizes.get(len(block), 0) + 1
                 samples.append({
                     "page_image_path": image_path,
                     "text": [line['text'] for line in block],
@@ -412,7 +422,9 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
         if skipped_short:
             print(f"  Skipped {skipped_short} pages with fewer than {self.lines_per_crop} usable lines")
         if skipped_lines:
-            print(f"  Skipped {skipped_lines} lines with empty GT or no polygon (block boundaries)")
+            print(f"  Skipped {skipped_lines} lines with empty GT or no polygon (excluded from blocks)")
+        if block_sizes:
+            print("  Block sizes: " + ", ".join(f"{n} lines: {c}" for n, c in sorted(block_sizes.items())))
         print(f"  Extracted {len(samples)} blocks of <= {self.lines_per_crop} lines "
               f"from {len(xml_files) - skipped - skipped_short} pages")
         return samples
@@ -443,6 +455,20 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
             },
         ]}
 
+    def _check_seq_length(self):
+        """
+        Refuse a max_seq_length that the largest crop alone nearly fills: a sequence cut at
+        max_seq_length loses the end of the target, since the transcription comes last.
+        Qwen3.5 / MEDUSA: patch 16, spatial merge 2 -> one image token per 32x32 pixels.
+        """
+        est_image_tokens = self.hyperparams['max_pixels'] // (32 * 32)
+        min_seq = est_image_tokens + 64 * self.lines_per_crop + 128
+        if self.hyperparams['max_seq_length'] < min_seq:
+            raise ValueError(
+                f"max_seq_length={self.hyperparams['max_seq_length']} too small for crops of up to "
+                f"{self.hyperparams['max_pixels']} pixels (~{est_image_tokens} image tokens) plus "
+                f"{self.lines_per_crop} lines of text: use at least {min_seq}")
+
     def train(self, data_path=None, seed=42):
         from unsloth import FastVisionModel
         from unsloth.trainer import UnslothVisionDataCollator
@@ -456,6 +482,8 @@ class VLMMultiLineHTRTask(BaseVLMHTR):
         """
         if not data_path:
             raise ValueError("Training data path is required")
+
+        self._check_seq_length()
 
         data_paths = data_path if isinstance(data_path, list) else [data_path]
         global_path = str(data_paths[0].parent)
