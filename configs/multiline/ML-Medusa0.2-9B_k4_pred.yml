@@ -16,7 +16,7 @@ tasks:
     type: VLMMultiLineHTR
     config:
       use_metadata: true
-      model_name: 'outputs/Medusa0.2MultiLine-9B-k4'
+      model_name: 'outputs/Medusa0.2Multiline-9B-k4'
       device_map: "auto"
       lines_per_crop: 4
       max_new_tokens: 512
