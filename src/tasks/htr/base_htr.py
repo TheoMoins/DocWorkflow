@@ -139,6 +139,7 @@ class BaseHTR(BaseTask):
                         'cer': cer(page_gt_texts, page_pred_texts),
                         'wer': wer(page_gt_texts, page_pred_texts),
                         'char_count': sum(len(t) for t in page_gt_texts),
+                        'line_count': sum(1 for line in gt_lines if line['text'].strip()),
                         'word_count': sum(len(t.split()) for t in page_gt_texts)
                     })
             except Exception as e:

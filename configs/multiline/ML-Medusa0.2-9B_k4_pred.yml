@@ -1,7 +1,4 @@
-# Serveur local (hors Jean Zay) : multiligne k=4 avec le modèle fusionné MEDUSA 0.2 9B + adapter.
-# À lancer depuis la racine du dépôt (chemins relatifs : ../data/..., outputs/...).
-# Test de la compétition par défaut ; valid avec : predict -t htr -d valid -o results/ML-Medusa0.2-9B_k4_valid
-run_name: "ML-Medusa0.2-9B_k4_test"
+run_name: "ML-Medusa0.2-9B_k4_prop_test"
 output_dir: "results"
 device: "cuda"
 use_wandb: false
@@ -21,7 +18,8 @@ tasks:
       lines_per_crop: 4
       max_new_tokens: 512
       line_batch_size: 4
-      max_pixels: 401408
+      max_pixels: 401408          # par ligne (max_pixels_mode: proportional)
+      max_pixels_mode: proportional
       prompt_template: >
         Transcribe the handwritten text in this image, one output line per line of text.
         {conventions}

@@ -5,6 +5,7 @@ from rich.console import Console
 
 from src.tasks.base_tasks import BaseTask
 from src.utils.metrics import save_score_csvs, save_zonemap_csv, save_zonemap_scatter
+from src.utils.timing import timing_metrics
 
 
 def score(
@@ -36,6 +37,17 @@ def score(
             wer_df = pd.DataFrame.from_dict(wer_analysis[i],orient='index',columns=['count']).sort_values('count',ascending=False)
             wer_df.to_csv(dir / Path("wer_"+names[i]+".csv"))
     all_metrics = results['metrics']
+
+    # Inference times recorded by predict in the prediction folder (if any)
+    time_metrics = timing_metrics(pred_path, results['page_scores'])
+    if time_metrics:
+        all_metrics.update(time_metrics)
+        spl = time_metrics['time/seconds_per_line']
+        print(f"\n⏱  Inference: {time_metrics['time/total_seconds']:.0f}s for "
+              f"{time_metrics['time/pages_timed']} pages, "
+              f"{time_metrics['time/seconds_per_page']:.2f}s/page"
+              + (f", {spl:.3f}s/line" if spl else "")
+              + f" ({time_metrics['time/device']})")
 
     # Split zonemap metrics into a separate file
     zonemap_metrics = {k: v for k, v in all_metrics.items() if k.startswith('zonemap/')}

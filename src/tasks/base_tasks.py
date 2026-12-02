@@ -13,6 +13,7 @@ from src.utils.metadata import load_metadata, display_metadata_metrics
 from src.utils.metrics import aggregate_metrics
 from src.utils.wandb import prepare_wandb_data
 from src.utils.memory_monitor import ensure_memory_safe, get_available_memory_gb
+from src.utils.timing import Timer, record_timing
 
 class BaseTask(ABC):
     """
@@ -444,7 +445,9 @@ class BaseTask(ABC):
         """
         # Ensure model is loaded
         if not self.model:
-            self.load()
+            with Timer() as load_timer:
+                self.load()
+            print(f"  ⏱  Model loaded in {load_timer.seconds:.1f}s (not counted in inference times)")
         
         # Discover dataset structure
         file_extensions = self._get_file_extensions()
@@ -474,13 +477,17 @@ class BaseTask(ABC):
 
             self._check_memory()
 
-            return self._process_batch(
-                file_paths=file_paths,
-                source_dir=data_path,
-                output_dir=output_dir,
-                save_image=save_image,
-                **kwargs
-            )
+            with Timer() as timer:
+                results = self._process_batch(
+                    file_paths=file_paths,
+                    source_dir=data_path,
+                    output_dir=output_dir,
+                    save_image=save_image,
+                    **kwargs
+                )
+            record_timing(output_dir, "", len(file_paths), timer.seconds)
+            print(f"  ⏱  {timer.seconds:.1f}s for {len(file_paths)} files")
+            return results
         
         else:
             # Hierarchical structure: process by subdirectory
@@ -546,13 +553,15 @@ class BaseTask(ABC):
                 if meta_path.exists() and not meta_output.exists():
                     shutil.copy2(meta_path, meta_output)
                     
-                results = self._process_batch(
-                    file_paths=files_to_process,
-                    source_dir=subdir_path,
-                    output_dir=str(subdir_output),
-                    save_image=save_image,
-                    **kwargs
-                )
+                with Timer() as timer:
+                    results = self._process_batch(
+                        file_paths=files_to_process,
+                        source_dir=subdir_path,
+                        output_dir=str(subdir_output),
+                        save_image=save_image,
+                        **kwargs
+                    )
+                record_timing(output_dir, subdir_name, len(files_to_process), timer.seconds)
                 if results:
                     all_results.extend(results if isinstance(results, list) else [results])
             except Exception as e:
